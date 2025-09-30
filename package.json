@@ -1,0 +1,17 @@
+{
+  "name": "zabbix-tensorflow-anomaly-detector",
+  "version": "1.0.0",
+  "description": "Zabbix API integration with TensorFlow.js autoencoder for anomaly detection",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@tensorflow/tfjs-node": "^4.16.0",
+    "axios": "^1.6.7",
+    "date-fns": "^3.6.0",
+    "winston": "^3.10.0",
+    "dotenv": "^16.4.5"
+  }
+}
