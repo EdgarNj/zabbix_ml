@@ -202,6 +202,17 @@ const trainDetectors = async (historyPerItem) => {
 const evaluateLatest = async (client, historyPerItem) => {
   const anomalies = [];
   const windowStart = Date.now() - config.reporting.windowMinutes * 60 * 1000;
+  const noAnomalyValue = config.statusBoard.initialValue ?? '0';
+  const statusMode = config.statusBoard.mode;
+
+  const monitoredHosts = new Map();
+  itemMetadata.forEach((meta) => {
+    const hostId = meta.hostId;
+    if (!hostId || monitoredHosts.has(hostId)) {
+      return;
+    }
+    monitoredHosts.set(hostId, meta.hostName ?? 'unknown-host');
+  });
 
   for (const { item, history } of historyPerItem) {
     const info = itemMetadata.get(item.itemId);
@@ -267,6 +278,7 @@ const evaluateLatest = async (client, historyPerItem) => {
         const timestampIso = formatISO(anomaly.timestamp);
         const clock = Math.floor(anomalyTime / 1000);
         anomalies.push({
+          hostId: metadata?.hostId ?? item.host?.hostid,
           hostName,
           itemName,
           timestamp: timestampIso,
@@ -326,31 +338,79 @@ const evaluateLatest = async (client, historyPerItem) => {
 
   if (!anomalies.length) {
     logger.info('No anomalies detected on this cycle');
+    if (statusMode === 'per-host') {
+      for (const [hostId, hostName] of monitoredHosts.entries()) {
+        await client.updateStatusBoard(noAnomalyValue, { hostId, hostName });
+      }
+    } else {
+      try {
+        await client.updateStatusBoard(noAnomalyValue);
+      } catch (error) {
+        logger.debug('Не удалось обновить статус (нет аномалий): %s', error.message);
+      }
+    }
     return;
   }
 
   anomalies.sort((a, b) => a.error - b.error);
   const grouped = new Map();
   anomalies.forEach((anomaly) => {
-    if (!grouped.has(anomaly.hostName)) {
-      grouped.set(anomaly.hostName, []);
+    const hostKey = anomaly.hostId ?? anomaly.hostName;
+    if (!grouped.has(hostKey)) {
+      grouped.set(hostKey, {
+        hostId: anomaly.hostId,
+        hostName: anomaly.hostName,
+        entries: []
+      });
     }
-    grouped.get(anomaly.hostName).push(anomaly);
+    grouped.get(hostKey).entries.push(anomaly);
   });
 
-  const summaryLines = Array.from(grouped.entries())
-    .sort(([hostA], [hostB]) => hostA.localeCompare(hostB))
-    .map(([hostName, hostAnomalies]) => {
-      const details = hostAnomalies
+  const summaryLines = Array.from(grouped.values())
+    .sort((a, b) => a.hostName.localeCompare(b.hostName))
+    .map((group) => {
+      const details = group.entries
         .map(
           (anomaly) =>
             `  • ${anomaly.itemName} @ ${anomaly.timestamp} value=${anomaly.value.toFixed(4)} error=${anomaly.error.toFixed(6)}`
         )
         .join('\n');
-      return `${hostName} (${hostAnomalies.length}):\n${details}`;
+      return `${group.hostName} (${group.entries.length}):\n${details}`;
     });
 
   logger.warn('Аномалии за цикл:\n%s', summaryLines.join('\n'));
+
+  if (statusMode === 'per-host') {
+    const hostsWithAnomalies = new Set();
+    for (const group of grouped.values()) {
+      const payload = group.entries
+        .map(
+          (anomaly) =>
+            `• ${anomaly.itemName} @ ${anomaly.timestamp} value=${anomaly.value.toFixed(4)} error=${anomaly.error.toFixed(6)}`
+        )
+        .join('\n');
+      await client.updateStatusBoard(payload, {
+        hostId: group.hostId,
+        hostName: group.hostName
+      });
+      if (group.hostId) {
+        hostsWithAnomalies.add(group.hostId);
+      }
+    }
+
+    for (const [hostId, hostName] of monitoredHosts.entries()) {
+      if (!hostsWithAnomalies.has(hostId)) {
+        await client.updateStatusBoard(noAnomalyValue, { hostId, hostName });
+      }
+    }
+  } else {
+    const statusMessage = summaryLines.join('\n');
+    try {
+      await client.updateStatusBoard(statusMessage);
+    } catch (error) {
+      logger.debug('Не удалось обновить статус (есть аномалии): %s', error.message);
+    }
+  }
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -369,6 +429,11 @@ const main = async () => {
   const client = new ZabbixClient();
   await modelRepository.ensureBaseDir();
   await hydrateMetadata(client);
+  try {
+    await client.initializeStatusBoards(monitoredItems);
+  } catch (error) {
+    logger.error('Не удалось подготовить статусные item: %s', error.message);
+  }
   while (true) {
     logger.info('Запуск цикла обучения и оценки');
     await runCycle(client);

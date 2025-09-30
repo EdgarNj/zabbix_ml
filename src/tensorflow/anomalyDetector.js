@@ -207,6 +207,7 @@ export class AnomalyDetector {
       batchSize: params.autoencoder.batchSize,
       shuffle: true,
       validationData: valXs ? [valXs, valXs] : null,
+      verbose: 0,
       callbacks: {
         onEpochEnd: (epoch, logs) => {
           logger.debug(

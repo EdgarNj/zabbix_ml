@@ -1,4 +1,7 @@
 node_modules/
 models/
 .env
+.env.*
+run.log
+.DS_Store
 .DS_Store

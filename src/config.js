@@ -59,6 +59,19 @@ const parseBoolean = (value, fallback = false) => {
   return ['1', 'true', 'yes', 'on'].includes(value.toString().toLowerCase());
 };
 
+const parseStatusMode = (raw, hasHostId) => {
+  const fallback = hasHostId ? 'single' : 'disabled';
+  const mode = (raw ?? fallback).toLowerCase();
+  const allowed = ['disabled', 'single', 'per-host'];
+  if (!allowed.includes(mode)) {
+    throw new Error(`ANOMALY_STATUS_MODE must be one of ${allowed.join(', ')}`);
+  }
+  if (mode === 'single' && !hasHostId) {
+    throw new Error('ANOMALY_STATUS_HOST_ID is required when ANOMALY_STATUS_MODE=single');
+  }
+  return mode;
+};
+
 const parseTagList = (value) => {
   if (!value) {
     return [];
@@ -349,6 +362,9 @@ const resolveMlContext = (base, overrides, ctx = {}) => {
 
 const mlOverrides = loadMlOverrides();
 
+const statusHostId = optionalEnv('ANOMALY_STATUS_HOST_ID');
+const statusMode = parseStatusMode(process.env.ANOMALY_STATUS_MODE, statusHostId !== undefined);
+
 const mlBaseConfig = {
   lookbackWindow: toPositiveNumber(process.env.ML_LOOKBACK_WINDOW ?? 12, 'ML_LOOKBACK_WINDOW'),
   trainSplitRatio: toRatio(process.env.ML_TRAIN_SPLIT_RATIO ?? 0.9, 'ML_TRAIN_SPLIT_RATIO'),
@@ -438,9 +454,23 @@ export const config = {
       'Anomaly detected at {timestamp} value={value} error={error}',
     tags: parseTagList(process.env.ANOMALY_PROBLEM_TAGS),
     methodPreference: parseList(process.env.ANOMALY_ALERT_METHODS)
+  },
+  statusBoard: {
+    hostId: statusHostId,
+    mode: statusMode,
+    itemName: process.env.ANOMALY_STATUS_ITEM_NAME ?? 'Anomaly detector',
+    itemKey: process.env.ANOMALY_STATUS_ITEM_KEY ?? 'ml.anomaly.status',
+    initialValue: process.env.ANOMALY_STATUS_INITIAL_VALUE ?? '0',
+    createTrigger: parseBoolean(process.env.ANOMALY_STATUS_TRIGGER_ENABLED, true),
+    triggerName: process.env.ANOMALY_STATUS_TRIGGER_NAME ?? 'Anomaly detector alert',
+    triggerSeverity: toNumber(process.env.ANOMALY_STATUS_TRIGGER_SEVERITY, 3)
   }
 };
 
 if (config.alerts.severity < 0 || config.alerts.severity > 5) {
   throw new Error('ANOMALY_PROBLEM_SEVERITY must be between 0 and 5');
+}
+
+if (config.statusBoard.triggerSeverity < 0 || config.statusBoard.triggerSeverity > 5) {
+  throw new Error('ANOMALY_STATUS_TRIGGER_SEVERITY must be between 0 and 5');
 }

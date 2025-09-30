@@ -56,6 +56,8 @@ export class ZabbixClient {
     this.alertMethodCandidates = config.alerts.methodPreference.length
       ? [...config.alerts.methodPreference]
       : null;
+    this.statusBoardGlobal = null;
+    this.statusBoards = new Map();
   }
 
   async login() {
@@ -168,6 +170,210 @@ export class ZabbixClient {
       })
     );
     return historyPerItem.filter(({ history }) => history.length);
+  }
+
+  async pushStatusValueRaw(itemId, value) {
+    const payload = [
+      {
+        itemid: itemId,
+        value: value?.toString() ?? '',
+        clock: Math.floor(Date.now() / 1000)
+      }
+    ];
+    await this.call('history.push', payload);
+  }
+
+  async ensureGlobalStatusBoard() {
+    if (this.statusBoardGlobal?.itemId) {
+      return this.statusBoardGlobal;
+    }
+    const hostId = config.statusBoard.hostId;
+    if (!hostId) {
+      return null;
+    }
+    const host = await this.resolveHost(hostId);
+    const board = await this.createOrFindStatusItem(host.hostid, host.host);
+    this.statusBoardGlobal = board;
+    if (config.statusBoard.createTrigger) {
+      await this.ensureStatusTrigger(board);
+    }
+    return this.statusBoardGlobal;
+  }
+
+  async ensurePerHostStatusBoard({ hostId, hostName }) {
+    if (!hostId) {
+      return null;
+    }
+    if (this.statusBoards.has(hostId)) {
+      return this.statusBoards.get(hostId);
+    }
+    const host = hostName ? { host: hostName, hostid: hostId } : await this.resolveHost(hostId);
+    const board = await this.createOrFindStatusItem(host.hostid, host.host);
+    this.statusBoards.set(hostId, board);
+    if (config.statusBoard.createTrigger) {
+      await this.ensureStatusTrigger(board);
+    }
+    return board;
+  }
+
+  async createOrFindStatusItem(hostId, hostName) {
+    const itemKey = config.statusBoard.itemKey;
+    const existingItems = await this.call('item.get', {
+      hostids: [hostId],
+      filter: { key_: itemKey },
+      output: ['itemid', 'name']
+    });
+
+    let itemId;
+    if (existingItems.length) {
+      itemId = existingItems[0].itemid;
+      logger.debug(
+        'Нашёл существующий item статуса %s на хосте %s',
+        itemId,
+        hostName
+      );
+    } else {
+      const createResult = await this.call('item.create', {
+        hostid: hostId,
+        name: config.statusBoard.itemName,
+        key_: itemKey,
+        type: 2,
+        value_type: 4,
+        history: '30d',
+        trends: '0',
+        status: 0
+      });
+      itemId = createResult.itemids?.[0];
+      if (!itemId) {
+        throw new Error('Failed to create anomaly status item');
+      }
+      logger.info(
+        'Создан item для статуса аномалий: host=%s itemid=%s',
+        hostName,
+        itemId
+      );
+      await this.pushStatusValueRaw(itemId, config.statusBoard.initialValue);
+    }
+
+    return {
+      hostId,
+      hostName,
+      itemId
+    };
+  }
+
+  async ensureStatusTrigger(board) {
+    const triggerBaseName = config.statusBoard.triggerName;
+    const mode = config.statusBoard.mode;
+    const triggerName =
+      mode === 'per-host' ? `${triggerBaseName} (${board.hostName})` : triggerBaseName;
+
+    const triggers = await this.call('trigger.get', {
+      hostids: [board.hostId],
+      filter: { description: triggerName },
+      output: ['triggerid']
+    });
+
+    if (triggers.length) {
+      return triggers[0].triggerid;
+    }
+
+    const expression = `{${board.hostName}:${config.statusBoard.itemKey}.strlen()}>1`;
+    const createResult = await this.call('trigger.create', {
+      description: triggerName,
+      expression,
+      priority: config.statusBoard.triggerSeverity,
+      manual_close: 1
+    });
+
+    const triggerId = createResult.triggerids?.[0];
+    if (triggerId) {
+      logger.info(
+        'Создан trigger для контроля аномалий: host=%s triggerid=%s',
+        board.hostName,
+        triggerId
+      );
+    }
+    return triggerId ?? null;
+  }
+
+  async resolveHost(hostId) {
+    const hosts = await this.call('host.get', {
+      hostids: [hostId],
+      output: ['host', 'hostid']
+    });
+    const host = hosts[0];
+    if (!host) {
+      throw new Error(`Host with id ${hostId} not found or inaccessible for anomaly status board`);
+    }
+    return host;
+  }
+
+  async updateStatusBoard(value, context = {}) {
+    const mode = config.statusBoard.mode;
+    if (mode === 'disabled') {
+      return;
+    }
+    const stringValue = Array.isArray(value) ? value.join('\n') : value?.toString() ?? '';
+    try {
+      if (mode === 'single') {
+        const board = await this.ensureGlobalStatusBoard();
+        if (!board) {
+          return;
+        }
+        await this.pushStatusValueRaw(board.itemId, stringValue);
+      } else if (mode === 'per-host') {
+        const hostId = context.hostId;
+        if (!hostId) {
+          return;
+        }
+        const board = await this.ensurePerHostStatusBoard({
+          hostId,
+          hostName: context.hostName
+        });
+        if (!board) {
+          return;
+        }
+        await this.pushStatusValueRaw(board.itemId, stringValue);
+      }
+    } catch (error) {
+      logger.error('Не удалось обновить item статуса аномалий: %s', error.message);
+    }
+  }
+
+  async initializeStatusBoards(items = []) {
+    const mode = config.statusBoard.mode;
+    if (mode === 'disabled') {
+      return;
+    }
+    if (mode === 'single') {
+      await this.ensureGlobalStatusBoard();
+      return;
+    }
+
+    const seenHosts = new Map();
+    for (const item of items) {
+      const host = item.host;
+      if (!host?.hostid || seenHosts.has(host.hostid)) {
+        continue;
+      }
+      seenHosts.set(host.hostid, host.host ?? 'unknown-host');
+    }
+
+    for (const [hostId, hostName] of seenHosts.entries()) {
+      try {
+        const board = await this.ensurePerHostStatusBoard({ hostId, hostName });
+        if (board) {
+          await this.pushStatusValueRaw(board.itemId, config.statusBoard.initialValue);
+        }
+      } catch (error) {
+        logger.error(
+          'Не удалось подготовить item статуса аномалий на host=%s: %s',
+          hostName,
+          error.message
+        );
+      }
+    }
   }
 
   async getApiVersion() {
